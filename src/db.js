@@ -17,7 +17,17 @@ CREATE TABLE IF NOT EXISTS signals (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_user_created ON signals(user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  user_id TEXT NOT NULL,
+  window_start INTEGER NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, window_start)
+);
 `);
+
+db.pragma('journal_mode = WAL');
+db.pragma('busy_timeout = 3000');
 
 // failure simulation
 function maybeFail() {
@@ -43,6 +53,41 @@ export function getByIdemKey(idemKey) {
     'SELECT id, user_id as userId, type, payload, idempotency_key as idempotencyKey, created_at as createdAt FROM signals WHERE idempotency_key = ?'
   );
   return stmt.get(idemKey);
+}
+
+const RETRYABLE_CODES = new Set(['SQLITE_BUSY', 'SQLITE_LOCKED']);
+
+function isRetryable(err) {
+  if (RETRYABLE_CODES.has(err?.code)) return true;
+  if (err?.message === 'simulated_db_failure') return true;
+  return false;
+}
+
+export async function withRetry(fn, { retries = 4, baseMs = 20, maxMs = 500 } = {}) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!isRetryable(err) || attempt >= retries) throw err;
+      const backoff = Math.min(maxMs, baseMs * 2 ** attempt);
+      const jitter = Math.random() * backoff * 0.5;
+      await new Promise((r) => setTimeout(r, backoff / 2 + jitter));
+      attempt += 1;
+    }
+  }
+}
+
+const rateLimitStmt = db.prepare(`
+  INSERT INTO rate_limits (user_id, window_start, count)
+  VALUES (?, ?, 1)
+  ON CONFLICT(user_id, window_start) DO UPDATE SET count = count + 1
+  RETURNING count
+`);
+
+export function incrementRateLimit(userId, windowStart) {
+  maybeFail();
+  return rateLimitStmt.get(userId, windowStart).count;
 }
 
 export function listSignals(userId, limit) {
